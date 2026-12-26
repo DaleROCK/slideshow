@@ -1,0 +1,25 @@
+name: Build Mac app
+on: workflow_dispatch
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build
+        run: |
+          pip install pyinstaller pillow numpy opencv-python-headless imageio-ffmpeg pillow-heif
+          pyinstaller --windowed --noconfirm --name Slideshow --collect-all imageio_ffmpeg --collect-all pillow_heif album_slideshow.py
+          mkdir -p Slideshow_folder/Фото Slideshow_folder/Результат
+          cp -R dist/Slideshow.app Slideshow_folder/
+          ditto -c -k --sequesterRsrc --keepParent Slideshow_folder Slideshow.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Slideshow-${{ matrix.os }}
+          path: Slideshow.zip
