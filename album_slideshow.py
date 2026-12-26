@@ -41,7 +41,10 @@ def box_dims(a, bw, bh, H):
 
 class Tile:
     def __init__(self, m):
-        im = ImageOps.exif_transpose(Image.open(m["path"])).convert("RGB")
+        if "thumb" in m:
+            im = m["thumb"].convert("RGB")
+        else:
+            im = ImageOps.exif_transpose(Image.open(m["path"])).convert("RGB")
         pw, ph, b, bot, sp = m["pw"], m["ph"], m["b"], m["bot"], m["sp"]
         im = ImageOps.fit(im, (pw, ph), Image.LANCZOS)
         ow, oh = m["ow"], m["oh"]
@@ -80,7 +83,7 @@ def draw_tile(frame, slot, m, pos, rot, cam, blur):
     cx, cy, z = cam
     cs, sn = math.cos(rot), math.sin(rot)
     def geo(s, w, h):
-        A = np.array([[cs, -sn], [sn, cs]]) * (z / s)
+        A = np.array([[cs, -sn], [sn, cs]]) * (z * m.get("wsc", 1.0) / s)
         c = np.array([w / 2.0, h / 2.0])
         t = np.array([W / 2.0 + z * (pos[0] - cx), H / 2.0 + z * (pos[1] - cy)]) - A @ c
         return A, t
@@ -105,6 +108,8 @@ def draw_tile(frame, slot, m, pos, rot, cam, blur):
         p = patch(True)
     else:
         p = patch(False) * (1 - blur) + patch(True) * blur
+    if "dim" in m:
+        p[..., :3] *= m["dim"]
     a = p[..., 3:4] / 255.0
     roi = frame[y0:y1, x0:x1]
     roi *= (1 - a)
@@ -138,7 +143,48 @@ def amb_image(thumbs):
         parts.append(np.asarray(ImageOps.fit(t, (64 // len(thumbs), 36), Image.BILINEAR)).astype(np.float32))
     return np.concatenate(parts, 1) if len(parts) > 1 else np.asarray(ImageOps.fit(thumbs[0], (64, 36), Image.BILINEAR)).astype(np.float32)
 
-def build_plan(paths, W, H, hold, move, rng, shuffle, pairs, bgstyle, fly=False):
+def build_fillers(slides, infos, W, H, rng):
+    xs = [sl["pos"][0] for sl in slides]; ys = [sl["pos"][1] for sl in slides]
+    x0, x1 = min(xs) - 1.8 * W, max(xs) + 1.8 * W
+    y0, y1 = min(ys) - 1.8 * H, max(ys) + 1.8 * H
+    cell = 0.2 * H
+    nx, ny = int((x1 - x0) / cell) + 1, int((y1 - y0) / cell) + 1
+    cov = np.zeros((nx, ny), bool)
+    cells = [(i, j) for i in range(nx) for j in range(ny)]
+    rng.shuffle(cells)
+    ds = 0.3
+    out = []
+    for i, j in cells:
+        if cov[i, j]:
+            continue
+        inf = rng.choice(infos)
+        a = min(1.6, max(0.6, inf["aspect"]))
+        ws = rng.uniform(0.3, 0.5)
+        pw = ws * W if a >= 1 else ws * W * a * 1.15
+        ph = pw / a
+        b = 0.022 * H
+        bot = 2.4 * b
+        sp = 0.03 * H
+        ow, oh = pw + 2 * b, ph + b + bot
+        rot = math.radians(rng.uniform(-14, 14))
+        cx = x0 + (i + 0.5 + rng.uniform(-.4, .4)) * cell
+        cy = y0 + (j + 0.5 + rng.uniform(-.4, .4)) * cell
+        hw = (ow * abs(math.cos(rot)) + oh * abs(math.sin(rot))) / 2 * 0.8
+        hh = (oh * abs(math.cos(rot)) + ow * abs(math.sin(rot))) / 2 * 0.8
+        i0, i1 = int((cx - hw - x0) / cell), int((cx + hw - x0) / cell)
+        j0, j1 = int((cy - hh - y0) / cell), int((cy + hh - y0) / cell)
+        cov[max(0, i0):i1 + 1, max(0, j0):j1 + 1] = True
+        m = dict(thumb=inf["thumb"], pw=max(8, int(pw * ds)), ph=max(8, int(ph * ds)), b=max(1, int(b * ds)), bot=max(2, int(bot * ds)),
+                 sp=max(2, int(sp * ds)), wsc=1.0 / ds, dim=0.85, pos=(cx, cy), rot=rot, key=rng.random())
+        m["ow"], m["oh"] = m["pw"] + 2 * m["b"], m["ph"] + m["b"] + m["bot"]
+        m["w"], m["h"] = m["ow"] + 2 * m["sp"], m["oh"] + 2 * m["sp"]
+        out.append(m)
+    grid = {}
+    for k, m in enumerate(out):
+        grid.setdefault((int(m["pos"][0] // H), int(m["pos"][1] // H)), []).append(k)
+    return out, grid
+
+def build_plan(paths, W, H, hold, move, rng, shuffle, pairs, bgstyle, fly=False, dense=True):
     infos = []
     for p in paths:
         try:
@@ -211,7 +257,7 @@ def build_plan(paths, W, H, hold, move, rng, shuffle, pairs, bgstyle, fly=False)
     segs = []
     t = 0.0
     f0 = (pos[0][0], pos[0][1], 1.0)
-    segs.append(dict(t0=0, t1=2.0, kind="move", a=(pos[0][0], pos[0][1], 0.55 if bgstyle == "photos" else 0.85), b=f0, k=0, dip=0))
+    segs.append(dict(t0=0, t1=2.0, kind="move", a=(pos[0][0], pos[0][1], 0.5 if (bgstyle == "photos" or dense) else 0.85), b=f0, k=0, dip=0))
     t = 2.0
     for i in range(n):
         f = (pos[i][0], pos[i][1], 1.0)
@@ -219,7 +265,7 @@ def build_plan(paths, W, H, hold, move, rng, shuffle, pairs, bgstyle, fly=False)
         segs.append(dict(t0=t, t1=t + h_, kind="hold", a=f, b=f, k=i, dip=0, drift=0.035))
         t += h_
         if i < n - 1:
-            big = bgstyle == "photos" and (i % 8 == 7)
+            big = (bgstyle == "photos" or dense) and (i % 8 == 7)
             d = move + (0.7 if big else 0)
             nx = (pos[i + 1][0], pos[i + 1][1], 1.0)
             segs.append(dict(t0=t, t1=t + d, kind="move", a=f, b=nx, k=i, dip=0.95 if big else 0.0))
@@ -247,15 +293,17 @@ def cam_at(seg, t):
     lz = math.log(az) + (math.log(bz) - math.log(az)) * e - seg["dip"] * math.sin(math.pi * e)
     return (ax + (bx - ax) * e, ay + (by - ay) * e, math.exp(lz)), e
 
-def render(folder, outdir, res, fps, hold, move, bgstyle, shuffle, seed, music, progress, log, pairs=True, fly=False):
+def render(folder, outdir, res, fps, hold, move, bgstyle, shuffle, seed, music, progress, log, pairs=True, fly=False, dense=True):
     paths = sorted(p for p in glob.glob(os.path.join(folder, "*")) if p.lower().endswith(EXT) and not os.path.basename(p).startswith("."))
     if len(paths) < 2:
         raise RuntimeError("В папке нужно минимум 2 фото")
     W, H = RES[res]
     rng = random.Random(seed if seed else None)
     log("Читаю фото...")
-    tiles, slides, segs, total, infos = build_plan(paths, W, H, hold, move, rng, shuffle, pairs, bgstyle, fly)
+    tiles, slides, segs, total, infos = build_plan(paths, W, H, hold, move, rng, shuffle, pairs, bgstyle, fly, dense)
     n = len(slides)
+    fill, fgrid = build_fillers(slides, infos, W, H, rng) if dense else ([], {})
+    fcache = {}
     nframes = int(total * fps)
     log("Фото: %d, слайдов: %d, длина: %.1f с" % (len(infos), n, total))
     try:
@@ -298,8 +346,30 @@ def render(folder, outdir, res, fps, hold, move, bgstyle, shuffle, seed, music, 
         else:
             c = 14.0 if bgstyle == "black" else 238.0
             frame = np.full((H, W, 3), c, np.float32)
+        if fill:
+            hw_, hh_ = W / 2 / cam[2] + 0.6 * W, H / 2 / cam[2] + 0.6 * W
+            gi0, gi1 = int((cam[0] - hw_) // H), int((cam[0] + hw_) // H)
+            gj0, gj1 = int((cam[1] - hh_) // H), int((cam[1] + hh_) // H)
+            cand = []
+            for gi in range(gi0, gi1 + 1):
+                for gj in range(gj0, gj1 + 1):
+                    cand += fgrid.get((gi, gj), [])
+            cand.sort(key=lambda q: fill[q]["key"])
+            for fq in cand[:140]:
+                m = fill[fq]
+                sx = W / 2 + cam[2] * (m["pos"][0] - cam[0]); sy = H / 2 + cam[2] * (m["pos"][1] - cam[1])
+                dn = math.hypot((sx - W / 2) / W, (sy - H / 2) / W)
+                bl = 0.4 + 0.5 * smooth((dn - 0.3) / 0.6)
+                sl_ = fcache.pop(fq, [None])
+                fcache[fq] = sl_
+                draw_tile(frame, sl_, m, m["pos"], m["rot"], cam, bl)
+            while len(fcache) > 160:
+                fcache.pop(next(iter(fcache)))
+        top = [k]
+        if seg["kind"] == "move" and k < n - 1 and seg["a"][:2] != seg["b"][:2]:
+            top = [k + 1, k] if e < 0.5 else [k, k + 1]
         lo, hi = max(0, k - 3), min(n - 1, k + 8)
-        for j in range(hi, lo - 1, -1):
+        for j in [x for x in range(hi, lo - 1, -1) if x not in top] + top:
             sl = slides[j]
             ox_ = oy_ = 0.0
             ex = 0.0
@@ -331,7 +401,7 @@ def render(folder, outdir, res, fps, hold, move, bgstyle, shuffle, seed, music, 
 def gui():
     import tkinter as tk
     from tkinter import ttk, filedialog, messagebox
-    r = tk.Tk(); r.title("Photo Slideshow v4")
+    r = tk.Tk(); r.title("Photo Slideshow v5")
     B = base_dir()
     for n in ("Фото", "Результат"):
         try: os.makedirs(os.path.join(B, n), exist_ok=True)
@@ -339,7 +409,7 @@ def gui():
     v = dict(folder=tk.StringVar(value=os.path.join(B, "Фото")), out=tk.StringVar(value=os.path.join(B, "Результат")),
              res=tk.StringVar(value="1920x1080"), fps=tk.StringVar(value="30"),
              hold=tk.DoubleVar(value=1.5), move=tk.DoubleVar(value=1.6), bg=tk.StringVar(value="photos"),
-             shuffle=tk.BooleanVar(value=True), pairs=tk.BooleanVar(value=True), fly=tk.BooleanVar(value=False), seed=tk.StringVar(value=""), music=tk.StringVar())
+             shuffle=tk.BooleanVar(value=True), pairs=tk.BooleanVar(value=True), fly=tk.BooleanVar(value=False), dense=tk.BooleanVar(value=True), seed=tk.StringVar(value=""), music=tk.StringVar())
     def row(i, label, w):
         ttk.Label(r, text=label).grid(row=i, column=0, sticky="w", padx=8, pady=4); w.grid(row=i, column=1, sticky="we", padx=8)
     def pick(var, d=True):
@@ -354,7 +424,7 @@ def gui():
     row(4, "Пауза на фото, сек", ttk.Spinbox(r, from_=0.2, to=10, increment=0.1, textvariable=v["hold"]))
     row(5, "Переезд между фото, сек", ttk.Spinbox(r, from_=0.5, to=6, increment=0.1, textvariable=v["move"]))
     row(6, "Фон", ttk.Combobox(r, textvariable=v["bg"], values=["photos", "ambilight", "black", "white"], state="readonly"))
-    f7 = ttk.Frame(r); ttk.Checkbutton(f7, text="Случайный порядок", variable=v["shuffle"]).pack(side="left"); ttk.Checkbutton(f7, text="Пары вертикальных фото", variable=v["pairs"]).pack(side="left"); ttk.Checkbutton(f7, text="Улетающие фото", variable=v["fly"]).pack(side="left"); row(7, "Опции", f7)
+    f7 = ttk.Frame(r); ttk.Checkbutton(f7, text="Случайный порядок", variable=v["shuffle"]).pack(side="left"); ttk.Checkbutton(f7, text="Пары вертикальных фото", variable=v["pairs"]).pack(side="left"); ttk.Checkbutton(f7, text="Улетающие фото", variable=v["fly"]).pack(side="left"); ttk.Checkbutton(f7, text="Плотный стол", variable=v["dense"]).pack(side="left"); row(7, "Опции", f7)
     row(8, "Seed (пусто = каждый раз новый)", ttk.Entry(r, textvariable=v["seed"]))
     f3 = ttk.Frame(r); ttk.Entry(f3, textvariable=v["music"], width=40).pack(side="left"); ttk.Button(f3, text="Файл", command=lambda: pick(v["music"], False)).pack(side="left")
     row(9, "Музыка (необязательно)", f3)
@@ -367,7 +437,7 @@ def gui():
             seed = int(v["seed"].get()) if v["seed"].get().strip() else None
             render(v["folder"].get(), v["out"].get(), v["res"].get(), int(v["fps"].get()), float(v["hold"].get()), float(v["move"].get()),
                    v["bg"].get(), v["shuffle"].get(), seed, v["music"].get() or None,
-                   lambda x: r.after(0, pb.configure, {"value": x}), lambda s: r.after(0, st.set, s), pairs=v["pairs"].get(), fly=v["fly"].get())
+                   lambda x: r.after(0, pb.configure, {"value": x}), lambda s: r.after(0, st.set, s), pairs=v["pairs"].get(), fly=v["fly"].get(), dense=v["dense"].get())
         except Exception as e:
             r.after(0, messagebox.showerror, "Ошибка", str(e)); r.after(0, st.set, "Ошибка")
         finally:
